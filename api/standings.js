@@ -1,5 +1,7 @@
 let cachedToken = null;
 let tokenExpiry = 0;
+let lastKnownGoodPayload = null;
+const UPSTREAM_TIMEOUT_MS = 8000;
 
 async function getOpenF1Token() {
   if (cachedToken && Date.now() < tokenExpiry - 60000) return cachedToken;
@@ -21,13 +23,21 @@ async function getOpenF1Token() {
 }
 
 async function fetchJson(url, headers = {}) {
-  try {
-    const response = await fetch(url, { headers });
-    if (!response.ok) return null;
-    return response.json();
-  } catch {
-    return null;
+  // Jolpica occasionally drops an otherwise successful request. Retrying here
+  // is cheaper than publishing an empty championship to every connected client.
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), UPSTREAM_TIMEOUT_MS);
+    try {
+      const response = await fetch(url, { headers, signal: controller.signal });
+      if (response.ok) return await response.json();
+    } catch {
+      // Try once more below.
+    } finally {
+      clearTimeout(timeout);
+    }
   }
+  return null;
 }
 
 const getRaces = data => data?.MRData?.RaceTable?.Races || [];
@@ -133,7 +143,7 @@ function buildLatestSession(sessionData, weatherData, stintData, driverData, pos
 
 export default async function handler(req, res) {
   res.setHeader('Access-Control-Allow-Origin', '*');
-  res.setHeader('Cache-Control', 's-maxage=120, stale-while-revalidate=120');
+  res.setHeader('Cache-Control', 's-maxage=120, stale-while-revalidate=600, stale-if-error=86400');
 
   try {
     const token = await getOpenF1Token();
@@ -157,6 +167,22 @@ export default async function handler(req, res) {
     ]);
 
     const driverList = getStandingsList(driversData).DriverStandings || [];
+    const constructorList = getStandingsList(constructorsData).ConstructorStandings || [];
+    const scheduleRaces = getRaces(scheduleData);
+
+    // Never turn a temporary provider outage into a successful empty payload.
+    // Vercel/CDN can serve the last response and the browser keeps its local copy.
+    if (!driverList.length || !constructorList.length || !scheduleRaces.length) {
+      if (lastKnownGoodPayload) {
+        return res.status(200).json({
+          ...lastKnownGoodPayload,
+          _fetched_at_utc: new Date().toISOString(),
+          _stale: true
+        });
+      }
+      return res.status(503).json({ error: 'Standings provider temporarily unavailable' });
+    }
+
     const topPoints = parseFloat(driverList[0]?.points) || 0;
     const drivers = driverList.map(item => {
       const points = parseFloat(item.points) || 0;
@@ -176,7 +202,6 @@ export default async function handler(req, res) {
       };
     });
 
-    const constructorList = getStandingsList(constructorsData).ConstructorStandings || [];
     const topConstructorPoints = parseFloat(constructorList[0]?.points) || 1;
     const constructors = constructorList.map(item => ({
       id: teamId(item.Constructor),
@@ -189,7 +214,7 @@ export default async function handler(req, res) {
     }));
 
     const now = new Date();
-    const schedule = getRaces(scheduleData).map(race => {
+    const schedule = scheduleRaces.map(race => {
       const start = new Date(`${race.date}T${race.time || '15:00:00Z'}`);
       return {
         round: parseInt(race.round, 10) || 0,
@@ -247,10 +272,12 @@ export default async function handler(req, res) {
       if (race.Results?.[0]?.Driver) winners[race.round] = shortDriverName(race.Results[0].Driver);
     }
 
-    return res.status(200).json({
+    const payload = {
       drivers, constructors, schedule, next_race, last_race, qualifying, latest_session, winners,
       _fetched_at_utc: new Date().toISOString()
-    });
+    };
+    lastKnownGoodPayload = payload;
+    return res.status(200).json(payload);
   } catch (error) {
     console.error('Standings aggregation error:', error.message);
     return res.status(500).json({ error: error.message });

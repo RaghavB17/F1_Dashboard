@@ -2712,6 +2712,7 @@ const API_URL = (function () {
   return '/api/standings';
 })();
 const STORAGE_KEY = 'pit-wall:v1';
+const DATA_CACHE_KEY = 'pit-wall:standings:v1';
 const POLL_MS     = 5 * 60 * 1000;
 const COUNTRY_FALLBACK = '🏁';
 
@@ -3444,12 +3445,32 @@ function closeOnboarding(cfg) {
 }
 
 let pollTimer = null;
+function isUsableStandingsPayload(data) {
+  return !!data &&
+    Array.isArray(data.drivers) && data.drivers.length > 0 &&
+    Array.isArray(data.constructors) && data.constructors.length > 0 &&
+    Array.isArray(data.schedule) && data.schedule.length > 0;
+}
+function loadCachedStandings() {
+  try {
+    const cached = JSON.parse(localStorage.getItem(DATA_CACHE_KEY));
+    return isUsableStandingsPayload(cached) ? cached : null;
+  } catch {
+    return null;
+  }
+}
+function cacheStandings(data) {
+  try { localStorage.setItem(DATA_CACHE_KEY, JSON.stringify(data)); }
+  catch { /* Storage may be unavailable or full; the live response still renders. */ }
+}
 async function fetchAndRender(cfg) {
   try {
-    const r = await fetch('/api/standings', { headers: { 'accept': 'application/json' } });
+    const r = await fetch(API_URL, { headers: { 'accept': 'application/json' } });
     if (!r.ok) throw new Error('http ' + r.status);
     const data = await r.json();
+    if (!isUsableStandingsPayload(data)) throw new Error('incomplete standings payload');
     window.__latestData = data;
+    cacheStandings(data);
     renderAll(data, cfg);
     paintLiveIndicator(data, false);
   } catch (e) {
@@ -3847,7 +3868,7 @@ function rawTeamHex(id) { return TEAM_HEX[id] || null; }
 const CONSTRUCTOR_HISTORY = {
   ferrari:      { since: 1929, titles: 16, last: 2008, lineage: 'Scuderia Ferrari' },
   mercedes:     { since: 1954, titles: 8,  last: 2021, lineage: 'Mercedes (W196 → W15)' },
-  mclaren:      { since: 1966, titles: 8,  last: 1998, lineage: 'Bruce McLaren' },
+  mclaren:      { since: 1966, titles: 10, last: 2025, lineage: 'Bruce McLaren' },
   red_bull:     { since: 2005, titles: 6,  last: 2023, lineage: 'ex Jaguar / Stewart' },
   williams:     { since: 1977, titles: 9,  last: 1997, lineage: 'Williams Grand Prix' },
   haas:         { since: 2016, titles: 0,  last: null, lineage: 'Kannapolis · USA' },
@@ -4127,6 +4148,14 @@ function applyConfig(cfg) {
   window.__firstRender = true;
   const cfg = loadConfig();
   paintHeader(cfg);
+
+  // Render the last complete payload immediately. A transient backend failure
+  // can therefore never turn a populated dashboard into a blank one.
+  const cachedData = loadCachedStandings();
+  if (cachedData) {
+    window.__latestData = cachedData;
+    renderAll(cachedData, cfg);
+  }
 
   $('onbEdit').addEventListener('click', () => showOnboarding(loadConfig()));
 

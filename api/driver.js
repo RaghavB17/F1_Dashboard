@@ -1,6 +1,16 @@
+const DRIVER_IDS = {
+  ANT: 'antonelli', RUS: 'russell', LEC: 'leclerc', HAM: 'hamilton',
+  NOR: 'norris', PIA: 'piastri', VER: 'verstappen', HAD: 'hadjar',
+  LAW: 'lawson', LIN: 'lindblad', GAS: 'gasly', COL: 'colapinto',
+  ALB: 'albon', SAI: 'sainz', BEA: 'bearman', OCO: 'ocon', HUL: 'hulkenberg',
+  BOR: 'bortoleto', STR: 'stroll', ALO: 'alonso', BOT: 'bottas', PER: 'perez'
+};
+const driverCache = new Map();
+const UPSTREAM_TIMEOUT_MS = 8000;
+
 export default async function handler(req, res) {
     res.setHeader('Access-Control-Allow-Origin', '*');
-    res.setHeader('Cache-Control', 's-maxage=3600');
+    res.setHeader('Cache-Control', 's-maxage=3600, stale-while-revalidate=86400, stale-if-error=86400');
     
     const code = (req.query.code || '').toUpperCase();
     if (!code) {
@@ -18,37 +28,42 @@ export default async function handler(req, res) {
   
     try {
       const fetchJson = async (url) => {
-        try {
-          const response = await fetch(url);
-          if (!response.ok) return null;
-          return await response.json();
-        } catch (e) {
-          return null;
+        for (let attempt = 0; attempt < 2; attempt += 1) {
+          const controller = new AbortController();
+          const timeout = setTimeout(() => controller.abort(), UPSTREAM_TIMEOUT_MS);
+          try {
+            const response = await fetch(url, { signal: controller.signal });
+            if (response.ok) return await response.json();
+          } catch {
+            // Retry once before treating the provider as unavailable.
+          } finally {
+            clearTimeout(timeout);
+          }
         }
+        return null;
       };
   
-      // 1. Get driverId quickly from the current standings
-      const drvData = await fetchJson('https://api.jolpi.ca/ergast/f1/current/driverStandings.json');
-      const driverList = drvData?.MRData?.StandingsTable?.StandingsLists?.[0]?.DriverStandings || [];
-      
-      let driverId = null;
-      const driverMatch = driverList.find(d => d.Driver?.code === code);
-      
-      if (driverMatch) {
-          driverId = driverMatch.Driver.driverId;
-      } else {
-          const allDrvData = await fetchJson('https://api.jolpi.ca/ergast/f1/drivers.json?limit=1000');
-          const allDrivers = allDrvData?.MRData?.DriverTable?.Drivers || [];
-          const fallbackMatch = allDrivers.find(d => d.code === code);
-          if (fallbackMatch) driverId = fallbackMatch.driverId;
+      // Known current drivers do not need a second, fragile standings request
+      // merely to resolve an ID. Unknown codes still get the provider lookup.
+      let driverId = DRIVER_IDS[code] || null;
+      if (!driverId) {
+          const drvData = await fetchJson('https://api.jolpi.ca/ergast/f1/current/driverStandings.json');
+          const driverList = drvData?.MRData?.StandingsTable?.StandingsLists?.[0]?.DriverStandings || [];
+          const driverMatch = driverList.find(d => d.Driver?.code === code);
+          if (driverMatch) {
+            driverId = driverMatch.Driver.driverId;
+          } else {
+            const allDrvData = await fetchJson('https://api.jolpi.ca/ergast/f1/drivers.json?limit=1000');
+            const allDrivers = allDrvData?.MRData?.DriverTable?.Drivers || [];
+            const fallbackMatch = allDrivers.find(d => d.code === code);
+            if (fallbackMatch) driverId = fallbackMatch.driverId;
+          }
       }
       
       if (!driverId) {
-          return res.status(200).json({ 
-              career: { wins: 0, poles: 0 }, 
-              season_results: [], 
-              championships: WORLD_CHAMPIONS[code] || [] 
-          });
+          const cached = driverCache.get(code);
+          if (cached) return res.status(200).json({ ...cached, _stale: true });
+          return res.status(503).json({ error: 'Driver data temporarily unavailable' });
       }
   
       // 2. Fetch career stats and recent form concurrently
@@ -59,9 +74,16 @@ export default async function handler(req, res) {
       ]);
   
       const career = {
-        wins: parseInt(winsData?.MRData?.total || 0),
-        poles: parseInt(polesData?.MRData?.total || 0)
+        wins: parseInt(winsData?.MRData?.total, 10),
+        poles: parseInt(polesData?.MRData?.total, 10)
       };
+
+      // A failed lookup must not be presented as "0 career wins/poles".
+      if (!Number.isFinite(career.wins) || !Number.isFinite(career.poles)) {
+        const cached = driverCache.get(code);
+        if (cached) return res.status(200).json({ ...cached, _stale: true });
+        return res.status(503).json({ error: 'Driver statistics temporarily unavailable' });
+      }
   
       // 3. Process recent form
       const races = resultsData?.MRData?.RaceTable?.Races || [];
@@ -77,7 +99,8 @@ export default async function handler(req, res) {
   
       // Fallback: If current season has no races yet, fetch last year's results
       if (season_results.length === 0) {
-         const lastYearData = await fetchJson(`https://api.jolpi.ca/ergast/f1/2025/drivers/${driverId}/results.json`);
+         const previousSeason = new Date().getUTCFullYear() - 1;
+         const lastYearData = await fetchJson(`https://api.jolpi.ca/ergast/f1/${previousSeason}/drivers/${driverId}/results.json`);
          const lastYearRaces = lastYearData?.MRData?.RaceTable?.Races || [];
          season_results = lastYearRaces.map(r => {
            const resObj = r.Results?.[0] || {};
@@ -93,13 +116,12 @@ export default async function handler(req, res) {
       // 4. Instant Championship Lookup
       const championships = WORLD_CHAMPIONS[code] || [];
   
-      res.status(200).json({ career, season_results, championships });
+      const payload = { career, season_results, championships };
+      driverCache.set(code, payload);
+      res.status(200).json(payload);
     } catch (error) {
-      // Return safe fallback so the UI never crashes
-      res.status(200).json({ 
-          career: { wins: 0, poles: 0 }, 
-          season_results: [], 
-          championships: WORLD_CHAMPIONS[code] || [] 
-      });
+      const cached = driverCache.get(code);
+      if (cached) return res.status(200).json({ ...cached, _stale: true });
+      return res.status(503).json({ error: 'Driver data temporarily unavailable' });
     }
   }
