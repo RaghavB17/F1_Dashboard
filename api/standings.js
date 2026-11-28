@@ -170,9 +170,9 @@ export default async function handler(req, res) {
     const constructorList = getStandingsList(constructorsData).ConstructorStandings || [];
     const scheduleRaces = getRaces(scheduleData);
 
-    // Never turn a temporary provider outage into a successful empty payload.
-    // Vercel/CDN can serve the last response and the browser keeps its local copy.
-    if (!driverList.length || !constructorList.length || !scheduleRaces.length) {
+    // Never replace a complete response with empty data, but do not make the
+    // entire dashboard unavailable because a secondary upstream feed missed.
+    if (!driverList.length) {
       if (lastKnownGoodPayload) {
         return res.status(200).json({
           ...lastKnownGoodPayload,
@@ -180,7 +180,11 @@ export default async function handler(req, res) {
           _stale: true
         });
       }
-      return res.status(503).json({ error: 'Standings provider temporarily unavailable' });
+      return res.status(200).json({
+        drivers: [], constructors: [], schedule: [], winners: {},
+        _partial: true,
+        _fetched_at_utc: new Date().toISOString()
+      });
     }
 
     const topPoints = parseFloat(driverList[0]?.points) || 0;
@@ -274,9 +278,10 @@ export default async function handler(req, res) {
 
     const payload = {
       drivers, constructors, schedule, next_race, last_race, qualifying, latest_session, winners,
+      _partial: !constructorList.length || !scheduleRaces.length,
       _fetched_at_utc: new Date().toISOString()
     };
-    lastKnownGoodPayload = payload;
+    if (constructorList.length && scheduleRaces.length) lastKnownGoodPayload = payload;
     return res.status(200).json(payload);
   } catch (error) {
     console.error('Standings aggregation error:', error.message);

@@ -7,6 +7,18 @@ const DRIVER_IDS = {
 };
 const driverCache = new Map();
 const UPSTREAM_TIMEOUT_MS = 8000;
+const WORLD_CHAMPIONS = {
+  HAM: ['2008', '2014', '2015', '2017', '2018', '2019', '2020'],
+  VER: ['2021', '2022', '2023', '2024'],
+  ALO: ['2005', '2006'],
+  NOR: ['2025']
+};
+const unavailablePayload = code => ({
+  career: { wins: null, poles: null },
+  season_results: [],
+  championships: WORLD_CHAMPIONS[code] || [],
+  _partial: true
+});
 
 export default async function handler(req, res) {
     res.setHeader('Access-Control-Allow-Origin', '*');
@@ -16,15 +28,6 @@ export default async function handler(req, res) {
     if (!code) {
       return res.status(200).json({ career: { wins: 0, poles: 0 }, season_results: [], championships: [] });
     }
-  
-    // Hardcoded active World Champions for lightning-fast lookups. 
-    // This completely bypasses the Jolpica "season_year" API limitation.
-    const WORLD_CHAMPIONS = {
-      'HAM': ['2008', '2014', '2015', '2017', '2018', '2019', '2020'],
-      'VER': ['2021', '2022', '2023', '2024'], 
-      'ALO': ['2005', '2006'],
-      'NOR': ['2025']
-    };
   
     try {
       const fetchJson = async (url) => {
@@ -63,7 +66,7 @@ export default async function handler(req, res) {
       if (!driverId) {
           const cached = driverCache.get(code);
           if (cached) return res.status(200).json({ ...cached, _stale: true });
-          return res.status(503).json({ error: 'Driver data temporarily unavailable' });
+          return res.status(200).json(unavailablePayload(code));
       }
   
       // 2. Fetch career stats and recent form concurrently
@@ -82,7 +85,7 @@ export default async function handler(req, res) {
       if (!Number.isFinite(career.wins) || !Number.isFinite(career.poles)) {
         const cached = driverCache.get(code);
         if (cached) return res.status(200).json({ ...cached, _stale: true });
-        return res.status(503).json({ error: 'Driver statistics temporarily unavailable' });
+        return res.status(200).json(unavailablePayload(code));
       }
   
       // 3. Process recent form
@@ -122,6 +125,6 @@ export default async function handler(req, res) {
     } catch (error) {
       const cached = driverCache.get(code);
       if (cached) return res.status(200).json({ ...cached, _stale: true });
-      return res.status(503).json({ error: 'Driver data temporarily unavailable' });
+      return res.status(200).json(unavailablePayload(code));
     }
   }

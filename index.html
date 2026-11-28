@@ -2901,6 +2901,13 @@ function startCountdown(targetUtc) {
 function renderRaceHero(data) {
   const r = data.next_race;
   if (!r) {
+    if (data._partial) {
+      $('raceRound').textContent = '◆ Schedule updating';
+      $('raceName').innerHTML = 'Race data <em>returning soon</em>';
+      $('raceCircuit').textContent = '';
+      $('raceRoundInfo').textContent = '';
+      return;
+    }
     $('raceRound').textContent = '◆ Season complete';
     $('raceName').innerHTML = 'See you in <em>2027</em>';
     $('raceCircuit').textContent = '';
@@ -3447,9 +3454,7 @@ function closeOnboarding(cfg) {
 let pollTimer = null;
 function isUsableStandingsPayload(data) {
   return !!data &&
-    Array.isArray(data.drivers) && data.drivers.length > 0 &&
-    Array.isArray(data.constructors) && data.constructors.length > 0 &&
-    Array.isArray(data.schedule) && data.schedule.length > 0;
+    Array.isArray(data.drivers) && data.drivers.length > 0;
 }
 function loadCachedStandings() {
   try {
@@ -3468,7 +3473,17 @@ async function fetchAndRender(cfg) {
     const r = await fetch(API_URL, { headers: { 'accept': 'application/json' } });
     if (!r.ok) throw new Error('http ' + r.status);
     const data = await r.json();
-    if (!isUsableStandingsPayload(data)) throw new Error('incomplete standings payload');
+    if (!isUsableStandingsPayload(data)) {
+      // On a first visit, still render the shell (including the driver card)
+      // so a temporary standings outage is not a page-level failure. Once data
+      // exists, retain it rather than repainting it with an empty payload.
+      if (data._partial && !window.__latestData) {
+        renderAll(data, cfg);
+        paintLiveIndicator(null, true);
+        return;
+      }
+      throw new Error('empty standings payload');
+    }
     window.__latestData = data;
     cacheStandings(data);
     renderAll(data, cfg);
@@ -3897,7 +3912,11 @@ function renderNextRaces(data) {
   const sched = data.schedule || [];
   const idx = sched.findIndex(r => r.status === 'live' || r.status === 'upcoming');
   const slice = idx < 0 ? [] : sched.slice(idx, idx + 3);
-  if (!slice.length) { grid.innerHTML = '<div style="color:var(--ink-3); font-family:JetBrains Mono,monospace; font-size:12px; letter-spacing:.2em; text-transform:uppercase;">season closed · see you in 2027</div>'; return; }
+  if (!slice.length) {
+    const message = data._partial ? 'schedule updating · retaining current standings' : 'season closed · see you in 2027';
+    grid.innerHTML = `<div style="color:var(--ink-3); font-family:JetBrains Mono,monospace; font-size:12px; letter-spacing:.2em; text-transform:uppercase;">${message}</div>`;
+    return;
+  }
   grid.innerHTML = slice.map((r, i) => `
     <div class="next3-card${i === 0 ? ' is-next' : ''}" data-start="${r.start_utc}">
       <div class="n3-eyebrow">${i === 0 ? 'next race' : 'round ' + pad(r.round)} &middot; ${shortRaceDate(r.start_utc)}</div>
